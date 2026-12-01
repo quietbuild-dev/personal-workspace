@@ -1,12 +1,14 @@
 """Personal Workspace entry point: shared theme and navigation only."""
 
+from pathlib import Path
+
 import streamlit as st
 
 from workspace.theme import apply_theme
 
 st.set_page_config(
     page_title="Personal Workspace",
-    page_icon=":material/event_available:",
+    page_icon=str(Path(__file__).resolve().parent / "assets" / "personal-workspace.png"),
     layout="wide",
     initial_sidebar_state="collapsed",
 )
