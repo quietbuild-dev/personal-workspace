@@ -18,6 +18,7 @@ def _fake_ui():
     st.session_state = {}
     st.segmented_control.return_value = 7
     st.button.return_value = False
+    st.checkbox.return_value = False
     return st
 
 

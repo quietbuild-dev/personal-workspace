@@ -324,7 +324,8 @@ hr {border-color:#393640!important;}
     justify-content:space-between;gap:12px;flex-wrap:wrap;}
 .st-key-home_due_next .pw-home-due-line strong {color:#F1EEF5;font-size:1rem;
     font-weight:700;overflow-wrap:anywhere;}
-.st-key-home_due_next .pw-home-due-line span {color:#C0B7CA;
+/* Only style the deadline metadata, not nested shared priority badges. */
+.st-key-home_due_next .pw-home-due-line > span {color:#C0B7CA;
     font-size:.88rem;white-space:nowrap;}
 .st-key-home_due_next .pw-home-due-progress {margin-top:8px;}
 .st-key-home_due_next .pw-home-due-progress > span {font-size:.82rem;

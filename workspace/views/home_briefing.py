@@ -8,6 +8,7 @@ import streamlit as st
 from workspace.home_intelligence import daily_briefing, deadline_runway, display_duration
 from workspace.task_modes import is_simple_task
 from workspace.task_progress import ProgressPreference, progress_details
+from workspace.theme import priority_badge
 
 
 def render_daily_briefing(overview, now: datetime) -> None:
@@ -41,6 +42,7 @@ def _runway_row(
     *,
     timed=(),
     simple=False,
+    show_priority=False,
 ) -> None:
     due = (
         "Today"
@@ -66,10 +68,15 @@ def _runway_row(
         '<div class="pw-home-due-track">'
         f'<i style="width:{ratio}%"></i></div></div>'
     )
+    badge = (
+        f" · {priority_badge(task.priority)}"
+        if show_priority and task is not None and hasattr(task, "priority")
+        else ""
+    )
     st.markdown(
         '<div class="pw-home-due-row">'
         '<div class="pw-home-due-line">'
-        f"<strong>{escape(item.title)}</strong>"
+        f"<div><strong>{escape(item.title)}</strong>{badge}</div>"
         f"<span>{escape(label)}</span>"
         "</div>"
         f"{progress_markup}</div>",
@@ -130,14 +137,6 @@ def render_deadline_runway(
         expanded = st.session_state.get("home_all_deadlines", False)
         visible = items if expanded else items[:3]
         for item in visible:
-            priority_task = tasks_by_id.get(item.task_id)
-            if priority_labels and priority_task is not None:
-                priority_name = next(
-                    (name for name, rank in priority_labels.items()
-                     if rank == priority_task.priority),
-                    str(priority_task.priority),
-                )
-                st.caption(f"{priority_name} priority")
             _runway_row(
                 item,
                 tasks_by_id.get(item.task_id),
@@ -145,6 +144,7 @@ def render_deadline_runway(
                 steps_by_task.get(item.task_id, ()),
                 prefs.get(item.task_id, ProgressPreference()),
                 timed=timed_by_task.get(item.task_id, ()),
+                show_priority=bool(priority_labels),
                 simple=(
                     tasks_by_id.get(item.task_id) is not None
                     and (

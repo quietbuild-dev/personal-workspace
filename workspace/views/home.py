@@ -30,8 +30,10 @@ from workspace.planning_insights import compare_plans
 from workspace.quick_tasks import (
     create_quick_task,
     edit_quick_task,
+    edit_task_metadata,
     enable_quick_planning,
     initialize_quick_tasks,
+    linked_step_ids,
     restore_just_completed_task,
     toggle_quick_task,
 )
@@ -551,6 +553,9 @@ def _remember_task_done(task) -> None:
     """Keep the previous remaining estimate available for an immediate Undo."""
     toggle_quick_task(DEFAULT_DB_PATH, task.id, True)
     st.session_state["just_completed_task"] = (task.id, task.title, task.remaining_minutes)
+    management = st.session_state.get("task_management")
+    if management and management[1] == task.id:
+        st.session_state.pop("task_management", None)
     for key in (
         "open_task_details",
         "task_more_details_id",
@@ -572,10 +577,14 @@ def _reopen_task(task) -> None:
         st.session_state.pop("just_completed_task", None)
     for key in ("open_task_details", "task_more_details_id", "home_quick_progress"):
         st.session_state.pop(key, None)
+    management = st.session_state.get("task_management")
+    if management and management[1] == task.id:
+        _clear_task_management(task.id)
 
 
 def _view_task(task_id: int) -> None:
     """Open the exact task in the shared Tasks page (same browser tab)."""
+    st.session_state.pop("task_management", None)
     st.session_state["task_board_selected_task"] = task_id
     st.session_state["open_task_details"] = task_id
     st.switch_page("workspace/views/task_board.py")
@@ -618,6 +627,7 @@ def _home_task_actions(task, overview, *, key_prefix="home") -> None:
         key=f"{key_prefix}_progress_{task.id}",
         width="stretch",
     ):
+        st.session_state.pop("task_management", None)
         already_open = (
             st.session_state.get("open_task_details") == task.id
             and st.session_state.get("home_details_origin") == key_prefix
@@ -634,6 +644,7 @@ def _home_task_actions(task, overview, *, key_prefix="home") -> None:
             st.session_state.pop("task_more_details_id", None)
         st.rerun()
     if details.button("Details", key=f"{key_prefix}_details_{task.id}", width="stretch"):
+        st.session_state.pop("task_management", None)
         already_open = (
             st.session_state.get("open_task_details") == task.id
             and st.session_state.get("home_details_origin") == key_prefix
@@ -659,10 +670,214 @@ def _home_task_actions(task, overview, *, key_prefix="home") -> None:
             tuple(category_colors(DEFAULT_DB_PATH)),
             list_task_due_times(DEFAULT_DB_PATH),
         )
+    if overview is not None and getattr(overview, "tasks", None):
+        _task_management_buttons(task, done, details, key_prefix=key_prefix)
+        _task_management_panel(
+            overview, task, list_task_due_times(DEFAULT_DB_PATH), key_prefix=key_prefix,
+        )
+
+
+def _clear_task_management(task_id: int, *, deleted: bool = False) -> None:
+    """Close related panels without disturbing another task's selection."""
+    st.session_state.pop("task_management", None)
+    for key in (
+        "open_task_details", "task_more_details_id", "partial_task_id", "home_quick_progress"
+    ):
+        if st.session_state.get(key) == task_id:
+            st.session_state.pop(key, None)
+    if st.session_state.get("open_task_details") is None:
+        st.session_state.pop("home_details_origin", None)
+    if deleted and st.session_state.get("task_board_selected_task") == task_id:
+        st.session_state.pop("task_board_selected_task", None)
+    if deleted:
+        recent = st.session_state.get("just_completed_task")
+        if recent and recent[0] == task_id:
+            st.session_state.pop("just_completed_task", None)
+        if st.session_state.get("newly_added_task") == task_id:
+            st.session_state.pop("newly_added_task", None)
+    st.session_state["edit_task_rev"] = st.session_state.get("edit_task_rev", 0) + 1
+
+
+def _task_edit_form(overview, task, categories, deadline_times, *, key_prefix: str) -> None:
+    rev = st.session_state.get("edit_task_rev", 0)
+    key = f"manage_{key_prefix}_{task.id}_{rev}"
+    steps = [step for step in overview.advanced.steps if step.task_id == task.id]
+    timed = [step for step in steps if step.kind == "timed"]
+    simple = is_simple_task(task, steps, load_task_modes(DEFAULT_DB_PATH))
+    # Independently estimated study steps cannot be resized through their parent.
+    can_edit_effort = not simple and (
+        not timed or task.id in linked_step_ids(DEFAULT_DB_PATH)
+    )
+    original_remaining = (
+        sum(step.remaining_minutes for step in timed) if timed else task.remaining_minutes
+    )
+    category = _category_input(categories, key, selected=task.category)
+    with st.form(key):
+        name = st.text_input("Task name", value=task.title, key=f"{key}_name", max_chars=120)
+        left, right = st.columns(2, gap="small")
+        with left:
+            due = st.date_input(
+                "Deadline", value=task.deadline, format="DD/MM/YYYY", key=f"{key}_due"
+            )
+        with right:
+            current_due = deadline_times.get(task.id)
+            due_time = st.text_input(
+                "Due time", value=format_time(current_due) if current_due is not None else "",
+                placeholder="e.g. 11:05", help="24-hour time; clearing the date also clears the time.",
+                max_chars=5, key=f"{key}_time",
+            )
+        priority = st.selectbox(
+            "Priority", list(PRIORITIES), index=task.priority - 1, key=f"{key}_priority"
+        )
+        estimate, remaining = task.estimate_minutes, original_remaining
+        if can_edit_effort:
+            st.caption("Estimated time")
+            estimate = _duration_input(f"{key}_estimate", minutes=task.estimate_minutes)
+            st.caption("Unfinished work")
+            remaining = _duration_input(f"{key}_remaining", minutes=original_remaining)
+        elif not simple and timed:
+            st.caption("Study time is managed by this task's individual timed steps.")
+        must_finish = None
+        if not simple and task.status == "pending":
+            must_finish = st.checkbox(
+                "Must finish by deadline",
+                value=task_is_required(DEFAULT_DB_PATH, task) or task.deadline is None,
+                key=f"{key}_required",
+            )
+        if st.form_submit_button("Save changes", type="primary"):
+            def save():
+                # Validate before creating a category or changing task data.
+                minute = parse_due_clock(due_time) if due is not None else None
+                draft = TaskDraft(name, category, due, PRIORITIES[priority], estimate)
+                effort_changed = can_edit_effort and (
+                    estimate != task.estimate_minutes or remaining != original_remaining
+                )
+                if effort_changed and not 0 <= remaining <= estimate:
+                    raise ValueError("Unfinished work must fit within the estimated time.")
+                draft = TaskDraft(
+                    draft.title,
+                    create_category(DEFAULT_DB_PATH, draft.category),
+                    draft.deadline,
+                    draft.priority,
+                    draft.estimate_minutes,
+                )
+                if effort_changed:
+                    edit_quick_task(DEFAULT_DB_PATH, task.id, draft, remaining, due_minute=minute)
+                else:
+                    edit_task_metadata(DEFAULT_DB_PATH, task.id, draft, due_minute=minute)
+                if simple and task.status == "pending":
+                    # Adding a due date to a to-do must not turn it into required study work.
+                    set_required(DEFAULT_DB_PATH, task.id, False)
+                elif must_finish is not None:
+                    set_required(DEFAULT_DB_PATH, task.id, bool(due is not None and must_finish))
+                _clear_task_management(task.id)
+
+            _apply(save, "Task saved.")
+
+
+def _task_delete_form(task, *, key_prefix: str, overview=None) -> None:
+    """One deliberate confirmation, with a shorter message for simple to-dos."""
+    rev = st.session_state.get("edit_task_rev", 0)
+    key = f"manage_{key_prefix}_{task.id}_{rev}"
+    simple = overview is not None and is_simple_task(
+        task, overview.advanced.steps, load_task_modes(DEFAULT_DB_PATH)
+    )
+    st.markdown(f"**Delete {escape(task.title)}?**")
+    st.caption(
+        "Permanently removes this to-do and any linked data."
+        if simple else
+        "Permanently removes this task and any linked subtasks, study history and dependencies."
+    )
+    cancel, remove = st.columns(2, gap="small")
+    if cancel.button("Cancel", key=f"{key_prefix}_cancel_manage_{task.id}", type="tertiary", width="stretch"):
+        _clear_task_management(task.id)
+        st.rerun()
+    if remove.button("Delete", key=f"{key}_delete", type="secondary", width="stretch"):
+        def delete():
+            delete_task(DEFAULT_DB_PATH, task.id)
+            _clear_task_management(task.id, deleted=True)
+
+        _apply(delete, "Task deleted.")
+
+
+def _task_management_buttons(task, edit, remove, *, key_prefix: str, icons=False) -> None:
+    """Use the caller's existing columns to align secondary actions with primary ones."""
+    if task.status == "completed":
+        return
+    clicked = None
+    if edit.button(
+        ":material/edit:" if icons else "Edit", key=f"{key_prefix}_edit_{task.id}",
+        type="tertiary", help="Edit this item", width="stretch",
+    ):
+        clicked = "edit"
+    if remove.button(
+        ":material/delete_outline:" if icons else "Delete", key=f"{key_prefix}_delete_{task.id}",
+        type="tertiary", help="Delete this item", width="stretch",
+    ):
+        clicked = "delete"
+    if clicked is not None:
+        selection = (key_prefix, task.id, clicked)
+        old = st.session_state.get("task_management")
+        _clear_task_management(task.id)
+        for field in (
+            "open_task_details", "task_more_details_id", "partial_task_id",
+            "home_quick_progress", "home_details_origin",
+        ):
+            st.session_state.pop(field, None)
+        if old != selection:
+            st.session_state["task_management"] = selection
+        st.rerun()
+
+
+def _task_management_panel(overview, task, deadline_times, *, key_prefix: str, categories=None) -> None:
+    active = st.session_state.get("task_management")
+    if task.status == "completed" or active is None or active[:2] != (key_prefix, task.id):
+        return
+    if active[2] == "delete":
+        with st.container(key=f"pw_delete_panel_{key_prefix}_{task.id}"):
+            _task_delete_form(task, key_prefix=key_prefix, overview=overview)
+    else:
+        with st.container(border=True):
+            st.markdown(f"**Edit: {escape(task.title)}**")
+            if st.button("Cancel", key=f"{key_prefix}_cancel_manage_{task.id}", type="tertiary"):
+                _clear_task_management(task.id)
+                st.rerun()
+            _task_edit_form(
+                overview, task,
+                categories if categories is not None else tuple(category_colors(DEFAULT_DB_PATH)),
+                deadline_times, key_prefix=key_prefix,
+            )
+
+
+# Limit overrides to management widgets, leaving the rest of the theme alone.
+_MANAGEMENT_CSS = """<style>
+:is([class*="st-key-home_todo_edit_"], [class*="st-key-home_todo_delete_"],
+    [class*="st-key-home_due_edit_"], [class*="st-key-home_due_delete_"],
+    [class*="st-key-task_board_edit_"], [class*="st-key-task_board_delete_"]) button {
+    min-height: 28px !important; height: auto !important; padding: 2px 3px !important;
+    border: 1px solid transparent !important; background: transparent !important;
+    color: #B7ADBF !important; box-shadow: none !important; transform: none !important;
+    font-weight: 400 !important;
+}
+:is([class*="st-key-home_todo_edit_"], [class*="st-key-home_todo_delete_"],
+    [class*="st-key-home_due_edit_"], [class*="st-key-home_due_delete_"],
+    [class*="st-key-task_board_edit_"], [class*="st-key-task_board_delete_"]) button:hover {
+    background: #2C2A36 !important; color: #F1EEF5 !important;
+}
+:is([class*="st-key-task_board_edit_"], [class*="st-key-task_board_delete_"],
+    [class*="st-key-home_due_edit_"], [class*="st-key-home_due_delete_"]) button p {
+    font-size: .82rem !important;
+}
+[class*="st-key-pw_delete_panel_"] {padding: .55rem .7rem; border-left: 2px solid #665B70;
+    background: #22222B; border-radius: 6px; max-width: 30rem !important;}
+[class*="st-key-pw_delete_panel_"] button {min-height: 32px !important; padding: 3px 8px !important;}
+[class*="st-key-pw_delete_panel_"] [class*="st-key-manage_"] button {color: #F1B5B5 !important;}
+</style>"""
 
 
 def _home_priorities(overview, deadline_times: dict[int, int], today: date) -> None:
     """Today's due/scheduled work alongside unscheduled errands without deadlines."""
+    st.markdown(_MANAGEMENT_CSS, unsafe_allow_html=True)
     left, right = st.columns([1.1, 0.9], gap="medium")
     with left:
         with st.container(border=True):
@@ -680,8 +895,6 @@ def _home_priorities(overview, deadline_times: dict[int, int], today: date) -> N
                     "</div>",
                     unsafe_allow_html=True,
                 )
-                # Today's Focus is deliberately a plain list. Checklist controls
-                # live in Tasks; completion appears in Completed Today below.
                 st.markdown(
                     '<div style="border-bottom:1px solid #393640;margin:9px 0"></div>',
                     unsafe_allow_html=True,
@@ -699,7 +912,7 @@ def _home_priorities(overview, deadline_times: dict[int, int], today: date) -> N
                 }
                 .st-key-home_todo_list [data-testid="stCheckbox"] label p {
                     font-family: inherit !important;
-                    font-size: 1.125rem !important;
+                    font-size: 1rem !important;
                     font-weight: 400 !important;
                     line-height: 1.45 !important;
                     letter-spacing: normal !important;
@@ -718,13 +931,12 @@ def _home_priorities(overview, deadline_times: dict[int, int], today: date) -> N
             for task in todos if show_all_todos else todos[:5]:
                 # One native checkbox keeps its text and square aligned naturally.
                 # Completed items are omitted here; Undo remains in Completed today.
-                if st.checkbox(
-                    task.title,
-                    value=False,
-                    key=f"home_todo_check_{task.id}",
-                    help="Mark Done",
-                ):
-                    _apply(lambda t=task: _remember_task_done(t), "To-do done.")
+                label, edit, remove = st.columns([8, 1, 1], gap="small", vertical_alignment="center")
+                with label:
+                    if st.checkbox(task.title, value=False, key=f"home_todo_check_{task.id}"):
+                        _apply(lambda t=task: _remember_task_done(t), "To-do done.")
+                _task_management_buttons(task, edit, remove, key_prefix="home_todo", icons=True)
+                _task_management_panel(overview, task, deadline_times, key_prefix="home_todo")
             if len(todos) > 5:
                 label = (
                     "Show fewer to-dos" if show_all_todos else f"Show {len(todos) - 5} more to-dos"
@@ -782,6 +994,7 @@ def _task_rows(
     selected_task_id: int | None = None,
     sort_by: str = "Deadline",
 ) -> None:
+    st.markdown(_MANAGEMENT_CSS, unsafe_allow_html=True)
     st.subheader("Your tasks")
     progress_preferences = load_progress_preferences(DEFAULT_DB_PATH)
     task_modes = load_task_modes(DEFAULT_DB_PATH)
@@ -868,7 +1081,8 @@ def _task_rows(
                         unsafe_allow_html=True,
                     )
                 if (
-                    chosen_tracking == "Subtasks"
+                    task.status == "pending"
+                    and chosen_tracking == "Subtasks"
                     and checklist_for_task
                     and st.session_state.get("open_task_details") != task.id
                 ):
@@ -906,18 +1120,22 @@ def _task_rows(
                         width="stretch",
                     )
                 ):
+                    st.session_state.pop("task_management", None)
                     st.session_state["partial_task_id"] = (
                         None if st.session_state.get("partial_task_id") == task.id else task.id
                     )
                     st.rerun()
             with details:
-                if st.button("Details", key=f"details_{task.id}", width="stretch"):
+                if task.status == "pending" and st.button("Details", key=f"details_{task.id}", width="stretch"):
+                    st.session_state.pop("task_management", None)
                     current = st.session_state.get("open_task_details")
                     st.session_state["open_task_details"] = None if current == task.id else task.id
                     st.session_state.pop("task_more_details_id", None)
                     st.session_state.pop("home_quick_progress", None)
                     st.rerun()
-            if st.session_state.get("partial_task_id") == task.id and chosen_tracking != "Subtasks":
+            if task.status == "pending":
+                _task_management_buttons(task, action, details, key_prefix="task_board")
+            if task.status == "pending" and st.session_state.get("partial_task_id") == task.id and chosen_tracking != "Subtasks":
                 pref = progress_preferences.get(task.id, ProgressPreference())
                 st.markdown("**Update progress**")
                 # Keep the original tracking mode, even if subtasks were added later.
@@ -1021,14 +1239,17 @@ def _task_rows(
                                 st.session_state.pop("home_quick_progress", None)
 
                             _apply(save_partial, "Remaining work updated.")
-            if st.session_state.get("open_task_details") == task.id:
+            _task_management_panel(
+                overview, task, deadline_times, key_prefix="task_board", categories=categories,
+            )
+            if task.status == "pending" and st.session_state.get("open_task_details") == task.id:
                 _edit_task(overview, categories, deadline_times)
 
 
 def _edit_task(overview, categories, deadline_times) -> None:
     task_id = st.session_state.get("open_task_details")
     task = next((item for item in overview.tasks if item.id == task_id), None)
-    if task is None:
+    if task is None or task.status == "completed":
         st.session_state.pop("open_task_details", None)
         return
     steps = [item for item in overview.advanced.steps if item.task_id == task_id]
@@ -1240,93 +1461,9 @@ def _edit_task_full(overview, categories, deadline_times) -> None:
 
                     _apply(save_subtasks, "Subtasks added.")
         with st.expander("Edit task details", expanded=False):
-            rev = st.session_state.get("edit_task_rev", 0)
-            category = _category_input(categories, f"edit_{task.id}_{rev}", selected=task.category)
-            with st.form(f"edit_task_{task.id}_{rev}"):
-                name = st.text_input(
-                    "Task name", value=task.title, key=f"edit_name_{task.id}_{rev}"
-                )
-                left, right = st.columns(2, gap="small")
-                with left:
-                    due = st.date_input(
-                        "Deadline",
-                        value=task.deadline,
-                        format="DD/MM/YYYY",
-                        key=f"edit_due_{task.id}_{rev}",
-                    )
-                with right:
-                    current_due = deadline_times.get(task.id)
-                    due_time = st.text_input(
-                        "Due time",
-                        value=format_time(current_due) if current_due is not None else "",
-                        placeholder="e.g. 11:05",
-                        help="24-hour time, including any minute from 00 to 59.",
-                        max_chars=5,
-                        key=f"edit_time_{task.id}_{rev}",
-                    )
-                left, right = st.columns(2, gap="small")
-                with left:
-                    priority = st.selectbox(
-                        "Priority",
-                        list(PRIORITIES),
-                        index=task.priority - 1,
-                        key=f"edit_priority_{task.id}_{rev}",
-                    )
-                with right:
-                    st.caption("Estimated time")
-                    estimate = _duration_input(
-                        f"edit_estimate_{task.id}_{rev}",
-                        minutes=task.estimate_minutes,
-                    )
-                    st.caption("Unfinished work")
-                    remaining = _duration_input(
-                        f"edit_remaining_{task.id}_{rev}",
-                        minutes=(
-                            sum(timed_remaining) if timed_remaining else task.remaining_minutes
-                        ),
-                    )
-                must_finish = st.checkbox(
-                    "Must finish by deadline",
-                    value=task_is_required(DEFAULT_DB_PATH, task) or task.deadline is None,
-                    help="Keep this work protected when planning around deadlines.",
-                )
-                if st.form_submit_button("Save changes", type="primary"):
-
-                    def save():
-                        edit_quick_task(
-                            DEFAULT_DB_PATH,
-                            task.id,
-                            TaskDraft(
-                                name,
-                                create_category(DEFAULT_DB_PATH, category),
-                                due,
-                                PRIORITIES[priority],
-                                estimate,
-                            ),
-                            remaining,
-                            due_minute=parse_due_clock(due_time),
-                        )
-                        set_required(
-                            DEFAULT_DB_PATH, task.id, bool(due is not None and must_finish)
-                        )
-                        st.session_state["edit_task_rev"] = rev + 1
-                        st.session_state.pop("open_task_details", None)
-                        st.session_state.pop("task_board_selected_task", None)
-                        st.session_state.pop("task_more_details_id", None)
-                        st.session_state.pop("partial_task_id", None)
-
-                    _apply(save, "Task saved.")
+            _task_edit_form(overview, task, categories, deadline_times, key_prefix="legacy")
         with st.expander("Delete task"):
-            confirm = st.checkbox("I understand this also deletes scheduled study blocks")
-            if st.button("Delete permanently", disabled=not confirm, key=f"delete_{task.id}"):
-
-                def delete():
-                    delete_task(DEFAULT_DB_PATH, task.id)
-                    st.session_state.pop("open_task_details", None)
-                    st.session_state.pop("task_board_selected_task", None)
-                    st.session_state.pop("task_more_details_id", None)
-
-                _apply(delete, "Task deleted.")
+            _task_delete_form(task, key_prefix="legacy", overview=overview)
 
 
 def _home_planning_insight(overview, now: datetime, required_ids: frozenset[int]) -> None:
@@ -1432,7 +1569,7 @@ def main() -> None:
             )
         with b:
             st.markdown(
-                stat_card("Planned time", pretty_duration(planned), "Accepted this week"),
+                stat_card("Planned study time", pretty_duration(planned), "Accepted this week"),
                 unsafe_allow_html=True,
             )
         with c:
@@ -1457,7 +1594,7 @@ def main() -> None:
         task_modes=load_task_modes(DEFAULT_DB_PATH),
         priority_labels=PRIORITIES,
     )
-    # Deadline, Focus and To-do actions each render their own panel inline.
+    # Deadline and To-do actions each render their own panel inline.
     render_weekly_replay(overview.advanced, now, DEFAULT_DB_PATH)
 
 

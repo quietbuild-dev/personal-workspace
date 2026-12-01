@@ -162,6 +162,43 @@ def _other_unfinished(conn: sqlite3.Connection, task_id: int, auto_step_id: int)
 _UNSET = object()
 
 
+def edit_task_metadata(
+    db_path: Path,
+    task_id: int,
+    draft: TaskDraft,
+    *,
+    due_minute: int | None,
+) -> None:
+    """Edit identifying fields without resetting tracked time or completion.
+
+    Accepted sessions can reduce a timed step independently of the parent task.
+    A rename or deadline change must not restore that work or finish the task.
+    """
+    _validate_task_id(task_id)
+    validated = _validated(draft)
+    _validate_due_time(validated, due_minute)
+    initialize_quick_tasks(db_path)
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            """UPDATE tasks SET title=?,category=?,deadline=?,priority=? WHERE id=?""",
+            (
+                validated.title,
+                validated.category,
+                validated.deadline.isoformat() if validated.deadline else None,
+                validated.priority,
+                task_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("This task no longer exists.")
+        conn.execute(
+            "INSERT OR IGNORE INTO task_categories(name) VALUES (?)",
+            (validated.category,),
+        )
+        _write_due_time(conn, task_id, due_minute)
+
+
 def edit_quick_task(
     db_path: Path,
     task_id: int,
