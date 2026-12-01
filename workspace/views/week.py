@@ -45,6 +45,7 @@ from workspace.stale_bookings import (
 from workspace.study_dna import load_study_dna, required_task_ids
 from workspace.theme import priority_badge
 from workspace.views.calendar_import import render_calendar_import
+from workspace.views.workspace_import import render_workspace_import
 from workspace.views.goal_preview import choose_goal_preview
 from workspace.views.life_time import render_time_protection
 from workspace.views.plan_doctor import render_plan_doctor
@@ -846,6 +847,7 @@ def main() -> None:
             else:
                 st.success(f"Saved to: {saved_path}")
     render_calendar_import(snapshot, DEFAULT_DB_PATH)
+    render_workspace_import(DEFAULT_DB_PATH)
 
 
 if __name__ == "__main__":

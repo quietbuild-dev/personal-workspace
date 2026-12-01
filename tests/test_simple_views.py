@@ -24,6 +24,7 @@ class SimplePageSmokeTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.db = Path(self.temp.name) / "workspace.db"
         self.ui = MagicMock()
+        self.ui.file_uploader.return_value = None
         self.ui.session_state = {}
         self.ui.container.side_effect = lambda **_: nullcontext()
         self.ui.expander.side_effect = lambda *_, **__: nullcontext()
