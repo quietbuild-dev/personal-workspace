@@ -52,6 +52,7 @@ class SavedSession:
     end: int
     status: Literal["planned", "missed", "done"]
     actual_minutes: int
+    work_completed_minutes: int | None = None  # None: legacy estimate, not independently logged.
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,13 @@ class TaskState:
 
 
 @dataclass(frozen=True)
+class ReplayBaseline:
+    monday: date
+    source: Literal["original", "retained"]
+    bookings: tuple[tuple[date, int, str, int], ...]  # day, task ID, title, minutes
+
+
+@dataclass(frozen=True)
 class PlannerSnapshot:
     steps: tuple[StudyStep, ...]
     windows: tuple[TimeWindow, ...]
@@ -116,6 +124,7 @@ class PlannerSnapshot:
     preferences: tuple[DayPreference, ...] = ()
     dependencies: tuple[TaskDependency, ...] = ()
     task_states: tuple[TaskState, ...] = ()
+    replay_baselines: tuple[ReplayBaseline, ...] = ()
 
 
 @dataclass(frozen=True)

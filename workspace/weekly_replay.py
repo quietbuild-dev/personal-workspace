@@ -1,8 +1,4 @@
-"""Truthful historical summary from currently retained study-session records.
-
-This is deliberately NOT an immutable reconstruction of older proposals:
-accepted replanning can replace still-planned sessions in the current DB.
-"""
+"""Compare a preserved weekly planning baseline with recorded study time."""
 
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -32,6 +28,8 @@ class WeeklyReplay:
     sunday: date
     days: tuple[ReplayDay, ...]
     subjects: tuple[ReplaySubject, ...]
+    baseline_source: str = "current"
+    legacy_minutes: int = 0
 
     @property
     def booked_minutes(self) -> int:
@@ -56,33 +54,44 @@ def weekly_replay(snapshot: PlannerSnapshot, week_of: date) -> WeeklyReplay:
     monday, sunday = week_bounds(week_of)
     steps = {step.id: step for step in snapshot.steps}
     sessions = [s for s in snapshot.sessions if monday <= s.day <= sunday]
+    baseline = next((b for b in snapshot.replay_baselines if b.monday == monday), None)
+    task_names = {step.task_id: step.task_title for step in snapshot.steps}
+    def task_for(session):
+        step = steps.get(session.step_id)
+        return (step.task_id, step.task_title) if step else (-session.step_id, "Deleted task")
+
+    bookings = baseline.bookings if baseline else tuple(
+        (s.day, *task_for(s), s.end - s.start) for s in sessions
+    )
     days: list[ReplayDay] = []
     for offset in range(7):
         day = monday + timedelta(days=offset)
         rows = [s for s in sessions if s.day == day]
-        days.append(
-            ReplayDay(
-                day=day,
-                booked_minutes=sum(s.end - s.start for s in rows),
-                finished_minutes=sum(s.actual_minutes for s in rows if s.status == "done"),
-                missed_minutes=sum(s.end - s.start for s in rows if s.status == "missed"),
-                remaining_booked_minutes=sum(
-                    s.end - s.start for s in rows if s.status == "planned"
-                ),
-            )
-        )
-    groups: dict[str, list[int]] = {}
+        days.append(ReplayDay(
+            day=day,
+            booked_minutes=sum(minutes for d, _, _, minutes in bookings if d == day),
+            finished_minutes=sum(s.actual_minutes for s in rows if s.status == "done"),
+            missed_minutes=sum(s.end - s.start for s in rows if s.status == "missed"),
+            remaining_booked_minutes=sum(s.end - s.start for s in rows if s.status == "planned"),
+        ))
+    groups: dict[int, list] = {}
+    for _, task_id, title, minutes in bookings:
+        counters = groups.setdefault(task_id, [task_names.get(task_id, title), 0, 0])
+        counters[1] += minutes
     for s in sessions:
-        step = steps.get(s.step_id)
-        title = step.task_title if step else "Deleted task"
-        counters = groups.setdefault(title, [0, 0])
-        counters[0] += s.end - s.start
-        counters[1] += s.actual_minutes if s.status == "done" else 0
+        if s.status != "done":
+            continue
+        task_id, title = task_for(s)
+        counters = groups.setdefault(task_id, [title, 0, 0])
+        counters[2] += s.actual_minutes
     subjects = tuple(
-        ReplaySubject(title, count[0], count[1])
-        for title, count in sorted(groups.items(), key=lambda it: (-it[1][0], it[0]))
+        ReplaySubject(title, planned, actual)
+        for title, planned, actual in sorted(groups.values(), key=lambda it: (-it[1], it[0]))
     )
-    return WeeklyReplay(monday, sunday, tuple(days), subjects)
+    legacy = sum(s.actual_minutes for s in sessions
+                 if s.status == "done" and s.work_completed_minutes is None)
+    return WeeklyReplay(monday, sunday, tuple(days), subjects,
+                        baseline.source if baseline else "current", legacy)
 
 
 def completed_tasks_in_week(tasks, monday: date, sunday: date) -> int:

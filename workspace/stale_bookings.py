@@ -14,6 +14,7 @@ from workspace.advanced_planner import PlannerSnapshot, SavedSession, week_bound
 from workspace.advanced_repository import (
     StaleProposalError,
     _connect,
+    _capture_replay_baseline,
     _fetch_snapshot,
     initialize_advanced,
 )
@@ -73,6 +74,7 @@ def remove_outdated_bookings(
             ).fetchall()
             if len(rows) != len(session_ids) or any(row["status"] != "planned" for row in rows):
                 raise StaleProposalError("One of these bookings has changed. Review again.")
+            _capture_replay_baseline(conn, *week_bounds(now.date()), "retained")
             conn.executemany(
                 "DELETE FROM scheduled_sessions WHERE id=? AND status='planned'",
                 [(session_id,) for session_id in session_ids],

@@ -533,12 +533,15 @@ def render_weekly_calendar(db_path: Path) -> None:
                         )
                     with amount_col:
                         amount = st.number_input(
-                            "Minutes worked",
-                            min_value=1,
-                            max_value=max(1, step.remaining_minutes),
-                            value=min(session.end - session.start, max(1, step.remaining_minutes)),
-                            key=f"actual_{session.id}",
+                            "Minutes actually studied", min_value=1, max_value=1440,
+                            value=None, step=1, key=f"actual_{session.id}",
                         )
+                        max_work = min(session.end - session.start, step.remaining_minutes)
+                        work = st.number_input(
+                            "Estimated work completed (min)", min_value=0,
+                            max_value=max_work, value=max_work, step=1,
+                            key=f"work_{session.id}",
+                        ) if max_work else 0
                     with action_col:
                         started = session.day < today or (
                             session.day == today and session.start <= now.hour * 60 + now.minute
@@ -551,11 +554,11 @@ def render_weekly_calendar(db_path: Path) -> None:
                             if st.button(
                                 "Log work",
                                 key=f"done_session_{session.id}",
-                                disabled=not started or step.remaining_minutes == 0,
+                                disabled=not started or amount is None,
                             ):
                                 _save_or_report(
                                     lambda: (
-                                        record_session(db_path, session.id, "done", amount),
+                                        record_session(db_path, session.id, "done", amount, work_completed_minutes=work),
                                         f"Logged {amount} minutes. "
                                         "Review a new plan for unfinished work.",
                                     )[1]

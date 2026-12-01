@@ -367,18 +367,31 @@ def _selected_session(snapshot, selected_id: int, now: datetime) -> None:
             options.append("Reschedule")
             if not begun:
                 st.caption("This session hasn't started. You can change its time.")
-            status = st.selectbox("What happened?", options)
+            status = st.selectbox("What happened?", options, key=f"session_status_{session.id}")
             with st.form(f"session_result_{session.id}"):
                 max_work = min(session.end - session.start, step.remaining_minutes)
                 remaining_after = None
-                if status == "Partially done":
-                    st.caption("How much of this session's work is still unfinished?")
-                    remaining_after = st.number_input(
-                        "Minutes left (estimate)",
-                        min_value=1,
-                        max_value=max(1, max_work - 1),
-                        value=max(1, max_work // 2),
+                actual = None
+                if status in ("Done", "Partially done"):
+                    st.caption(f"Planned study time · {_duration(session.end - session.start)}")
+                    actual = st.number_input(
+                        "Minutes actually studied", min_value=1, max_value=1440,
+                        value=None, step=1, placeholder="Enter minutes",
+                        key=f"actual_study_{session.id}",
                     )
+                    if status == "Done":
+                        st.caption("Completes this session’s estimated work, not necessarily the whole task.")
+                    if status == "Partially done" and max_work <= 1:
+                        remaining_after = max_work
+                        st.caption("No estimated work completed in this session.")
+                    elif status == "Partially done":
+                        remaining_after = st.number_input(
+                            "Estimated session work left (min)",
+                            min_value=1,
+                            max_value=max_work,
+                            value=max(1, max_work // 2),
+                            step=1, key=f"work_left_{session.id}",
+                        )
                 if st.form_submit_button(
                     "Review new time" if status == "Reschedule" else "Save progress",
                     type="primary",
@@ -396,15 +409,16 @@ def _selected_session(snapshot, selected_id: int, now: datetime) -> None:
 
                         _save(mark_missed, "Session marked missed. Review a replacement below.")
                     else:
-                        if status == "Partially done" and max_work < 2:
-                            st.error("This session is too short for partial progress.")
+                        if actual is None:
+                            st.error("Enter how many minutes you actually studied.")
                         else:
                             amount = (
                                 max_work if status == "Done" else max_work - int(remaining_after)
                             )
 
                             def save_progress():
-                                record_session(DEFAULT_DB_PATH, session.id, "done", amount)
+                                record_session(DEFAULT_DB_PATH, session.id, "done", int(actual),
+                                               work_completed_minutes=amount, now=now)
                                 st.query_params.clear()
 
                             _save(save_progress, "Progress saved. Review any new suggestion below.")

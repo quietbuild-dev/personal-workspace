@@ -28,6 +28,7 @@ from workspace.advanced_planner import (
 from workspace.advanced_repository import (
     StaleProposalError,
     _connect,
+    _capture_replay_baseline,
     _fetch_snapshot,
     initialize_advanced,
     undo_last_plan,
@@ -392,6 +393,7 @@ def accept_time_protection(db_path: Path, preview: LifePreview, now: datetime) -
             if not still_feasible:
                 raise ValueError(explanation)
             proposal = preview.revision
+            _capture_replay_baseline(conn, proposal.monday, proposal.sunday, "retained")
             previous = {
                 (session.step_id, session.day, session.start, session.end): session.id
                 for session in latest.sessions
@@ -429,6 +431,7 @@ def accept_time_protection(db_path: Path, preview: LifePreview, now: datetime) -
                     for step_id, day, start, finish in sorted(desired - previous.keys())
                 ],
             )
+            _capture_replay_baseline(conn, proposal.monday, proposal.sunday, "original")
             saved_snapshot = _fetch_snapshot(conn)
             if accepted_conflicts(saved_snapshot, now):
                 raise ValueError("The protected schedule conflicts with existing obligations.")

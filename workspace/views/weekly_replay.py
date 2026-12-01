@@ -1,4 +1,4 @@
-"""Weekly replay with clear planned/completed/missed visual comparison."""
+"""Weekly replay with a preserved plan and independently logged study time."""
 
 from datetime import datetime, timedelta
 from html import escape
@@ -22,8 +22,8 @@ def _comparison_chart(summary):
     missed = [day.missed_minutes / 60 for day in summary.days]
     fig = go.Figure()
     for name, values, color in (
-        ("Booked", planned, "#B9A7CF"),
-        ("Completed", completed, "#91B9A4"),
+        ("Planned", planned, "#B9A7CF"),
+        ("Actual study", completed, "#91B9A4"),
     ):
         fig.add_bar(
             name=name,
@@ -49,7 +49,7 @@ def _comparison_chart(summary):
 
 
 def render_weekly_replay(snapshot, now: datetime, db_path) -> None:
-    with st.expander("Weekly replay · Planned vs completed", expanded=False):
+    with st.expander("Weekly replay · Planned vs actual", expanded=False):
         choice = (
             st.segmented_control(
                 "Week",
@@ -73,7 +73,15 @@ def render_weekly_replay(snapshot, now: datetime, db_path) -> None:
         first.metric("Tasks completed", tasks_completed)
         second.metric("Study recorded", _fmt(summary.finished_minutes))
         third.metric("Study sessions done", sessions_done)
-        if not summary.booked_minutes:
+        if summary.baseline_source == "original":
+            st.caption("Planned = first accepted weekly plan, before later revisions.")
+        elif summary.baseline_source == "retained":
+            st.caption("Planned = earliest retained bookings; earlier revisions are unavailable.")
+        else:
+            st.caption("Planned = currently retained bookings; no saved baseline for this week.")
+        if summary.legacy_minutes:
+            st.caption(f"Includes {_fmt(summary.legacy_minutes)} of older estimated study time.")
+        if not summary.booked_minutes and not summary.finished_minutes:
             st.caption("No study sessions recorded or booked for this week.")
             return
         fig, missed = _comparison_chart(summary)
@@ -93,7 +101,7 @@ def render_weekly_replay(snapshot, now: datetime, db_path) -> None:
                 ratio = (
                     min(100, 100 * subject.finished_minutes / subject.booked_minutes)
                     if subject.booked_minutes
-                    else 0
+                    else (100 if subject.finished_minutes else 0)
                 )
                 title = escape(subject.name)
                 st.markdown(

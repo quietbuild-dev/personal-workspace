@@ -111,6 +111,7 @@ def test_replay_renders_all_assignments_without_hidden_caveats(monkeypatch):
         days=(SimpleNamespace(day=date(2026, 11, 27), booked_minutes=60,
                               finished_minutes=30, missed_minutes=0),),
         subjects=subjects, booked_minutes=60, finished_minutes=30, pending_minutes=30,
+        baseline_source="original", legacy_minutes=0,
     )
     monkeypatch.setattr(weekly_replay, "weekly_replay", lambda *_: summary)
     monkeypatch.setattr(weekly_replay, "list_tasks", lambda *_: ())

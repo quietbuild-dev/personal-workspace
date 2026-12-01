@@ -17,6 +17,8 @@ from workspace.advanced_planner import (
     FixedEvent,
     PlannerSnapshot,
     RevisionProposal,
+    ReplayBaseline,
+    week_bounds,
     SavedSession,
     StudyStep,
     TaskDependency,
@@ -89,6 +91,11 @@ def initialize_advanced(db_path: Path) -> None:
                 actual_minutes INTEGER NOT NULL DEFAULT 0 CHECK(actual_minutes >= 0),
                 CHECK(start_minute >= 0 AND end_minute <= 1440 AND start_minute < end_minute)
             );
+            CREATE TABLE IF NOT EXISTS weekly_replay_baselines (
+                monday TEXT PRIMARY KEY,
+                source TEXT NOT NULL CHECK(source IN ('original','retained')),
+                bookings TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS study_break_preferences (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 minutes INTEGER NOT NULL CHECK(minutes IN (0,5,10,15))
@@ -134,6 +141,15 @@ def initialize_advanced(db_path: Path) -> None:
             CREATE INDEX IF NOT EXISTS idx_study_steps_task ON study_steps(task_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_week ON scheduled_sessions(day, status);
         """)
+        # Serialize the additive migration so concurrent page loads cannot race.
+        conn.execute("BEGIN IMMEDIATE")
+        if "work_completed_minutes" not in {
+            row["name"] for row in conn.execute("PRAGMA table_info(scheduled_sessions)")
+        }:
+            conn.execute(
+                "ALTER TABLE scheduled_sessions ADD COLUMN work_completed_minutes INTEGER "
+                "CHECK(work_completed_minutes >= 0)"
+            )
         conn.execute(
             "INSERT OR IGNORE INTO task_categories(name) "
             "SELECT DISTINCT category FROM tasks WHERE length(trim(category)) BETWEEN 1 AND 40"
@@ -501,6 +517,9 @@ def _fetch_snapshot(conn: sqlite3.Connection) -> PlannerSnapshot:
             dependency_rows,
         )
     ]
+    for row in payload[4]:
+        if row.get("work_completed_minutes") is None:
+            row.pop("work_completed_minutes", None)
     fingerprint = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -553,6 +572,7 @@ def _fetch_snapshot(conn: sqlite3.Connection) -> PlannerSnapshot:
             row["end_minute"],
             row["status"],
             row["actual_minutes"],
+            row["work_completed_minutes"],
         )
         for row in session_rows
     )
@@ -567,8 +587,16 @@ def _fetch_snapshot(conn: sqlite3.Connection) -> PlannerSnapshot:
         TaskDependency(r["task_id"], r["prerequisite_id"]) for r in dependency_rows
     )
     states = tuple(TaskState(r["id"], r["status"] == "completed") for r in parent_rows)
+    baselines = tuple(
+        ReplayBaseline(date.fromisoformat(row["monday"]), row["source"], tuple(
+            (date.fromisoformat(day), task_id, title, minutes)
+            for day, task_id, title, minutes in json.loads(row["bookings"])
+        ))
+        for row in conn.execute("SELECT * FROM weekly_replay_baselines ORDER BY monday")
+    )
     return PlannerSnapshot(
-        steps, windows, events, sessions, fingerprint, budgets, preferences, dependencies, states
+        steps, windows, events, sessions, fingerprint, budgets, preferences, dependencies, states,
+        baselines,
     )
 
 
@@ -609,6 +637,22 @@ def load_snapshot(db_path: Path) -> PlannerSnapshot:
         return snapshot
 
 
+def _capture_replay_baseline(conn, monday: date, sunday: date, source: str) -> None:
+    """Keep the first observed nonempty accepted plan, in the same transaction."""
+    if conn.execute("SELECT 1 FROM weekly_replay_baselines WHERE monday=?", (monday.isoformat(),)).fetchone():
+        return
+    bookings = conn.execute(
+        "SELECT s.day, t.id, t.title, SUM(s.end_minute-s.start_minute) "
+        "FROM scheduled_sessions s JOIN study_steps st ON st.id=s.step_id "
+        "JOIN tasks t ON t.id=st.task_id WHERE s.day BETWEEN ? AND ? "
+        "GROUP BY s.day,t.id,t.title ORDER BY s.day,t.id",
+        (monday.isoformat(), sunday.isoformat()),
+    ).fetchall()
+    if bookings:
+        conn.execute("INSERT INTO weekly_replay_baselines VALUES (?,?,?)",
+                     (monday.isoformat(), source, json.dumps([list(r) for r in bookings])))
+
+
 def accept_revision(db_path: Path, proposal: RevisionProposal, now: datetime) -> int:
     """Compare current state, revalidate, replace planned week in one SQLite transaction.
 
@@ -625,6 +669,7 @@ def accept_revision(db_path: Path, proposal: RevisionProposal, now: datetime) ->
                     "Planning data changed since the preview. Regenerate before accepting."
                 )
             validate_revision(latest, proposal, now)
+            _capture_replay_baseline(conn, proposal.monday, proposal.sunday, "retained")
             # Retain the actual database row IDs of unchanged sessions, not just
             # their visual positions. Delete and insert only the differences.
             previous = {
@@ -651,6 +696,7 @@ def accept_revision(db_path: Path, proposal: RevisionProposal, now: datetime) ->
                     for step_id, day, start, end in sorted(desired - previous.keys())
                 ],
             )
+            _capture_replay_baseline(conn, proposal.monday, proposal.sunday, "original")
             after_fingerprint = _fetch_snapshot(conn).fingerprint
             conn.execute(
                 "INSERT INTO last_plan_undo "
@@ -763,19 +809,30 @@ def record_session(
     status: str,
     actual_minutes: int = 0,
     *,
+    work_completed_minutes: int | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Missed work remains outstanding; done work reduces only that timed step."""
+    """Record elapsed study separately from estimated work completed.
+
+    Older callers may omit work_completed_minutes; their single value remains
+    a legacy estimate. Explicit logging stores both independently.
+    """
     if type(session_id) is not int or session_id <= 0 or status not in ("done", "missed"):
         raise ValueError("Choose a planned session and a valid result.")
     if (
         type(actual_minutes) is not int
         or (status == "missed" and actual_minutes != 0)
-        or (status == "done" and actual_minutes <= 0)
+        or (status == "done" and not 1 <= actual_minutes <= 1440)
     ):
         raise ValueError(
             "Completed sessions need positive actual minutes; missed sessions use zero."
         )
+    if work_completed_minutes is not None and (
+        type(work_completed_minutes) is not int or work_completed_minutes < 0
+        or (status == "missed" and work_completed_minutes != 0)
+    ):
+        raise ValueError("Enter a valid nonnegative estimate of work completed.")
+    completed_work = actual_minutes if work_completed_minutes is None else work_completed_minutes
     if now is None:
         now = datetime.now()
     if not isinstance(now, datetime) or now.tzinfo is not None:
@@ -816,15 +873,19 @@ def record_session(
                         "Record prerequisite completion before this dependent session. "
                         "Reserved time alone is not completed work."
                     )
-                if actual_minutes > row["remaining_minutes"]:
+                if completed_work > row["remaining_minutes"]:
                     raise ValueError("Completed minutes exceed remaining step work.")
+                if work_completed_minutes is not None and completed_work > row["duration"]:
+                    raise ValueError("Completed work exceeds the planned session estimate.")
                 conn.execute(
                     "UPDATE study_steps SET remaining_minutes=remaining_minutes-? WHERE id=?",
-                    (actual_minutes, row["step_id"]),
+                    (completed_work, row["step_id"]),
                 )
+            monday, sunday = week_bounds(when)
+            _capture_replay_baseline(conn, monday, sunday, "retained")
             conn.execute(
-                "UPDATE scheduled_sessions SET status=?,actual_minutes=? WHERE id=?",
-                (status, actual_minutes, session_id),
+                "UPDATE scheduled_sessions SET status=?,actual_minutes=?,work_completed_minutes=? WHERE id=?",
+                (status, actual_minutes, work_completed_minutes, session_id),
             )
             conn.commit()
         except Exception:
